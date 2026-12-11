@@ -1,337 +1,112 @@
-"""
-Training script for Hybrid miRNA Classification Model
-"""
-import argparse
-import json
-import os
+"""Train/evaluate the sequence plus typed-structure graph classifier."""
+import argparse, json, random, time
 from pathlib import Path
-
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, random_split
-from torch.optim import AdamW
-from transformers import get_linear_schedule_with_warmup
-from sklearn.metrics import accuracy_score, precision_recall_fscore_support, roc_auc_score
 import numpy as np
-from tqdm import tqdm
-
+import torch
+from torch.utils.data import DataLoader, Subset
+from transformers import get_linear_schedule_with_warmup
+from sklearn.metrics import (accuracy_score, average_precision_score, f1_score,
+                             matthews_corrcoef, roc_auc_score)
 from .config import ModelConfig
-from .dataset import MirNADataset, collate_hybrid_batch
+from .dataset import MiRNADataset, collate_hybrid_batch
 from .model import HybridMirNA
+from .splits import cluster_sequences, stratified_group_split
+from .advanced_training import FocalLoss
+from .metrics import bootstrap_ci
 
 
-def compute_metrics(predictions, labels):
-    """Compute classification metrics."""
-    preds = predictions.argmax(dim=1).cpu().numpy()
-    labels = labels.cpu().numpy()
-    
-    acc = accuracy_score(labels, preds)
-    precision, recall, f1, _ = precision_recall_fscore_support(
-        labels, preds, average='binary', zero_division=0
-    )
-    
-    # ROC-AUC (using probabilities)
-    try:
-        probs = torch.softmax(predictions, dim=1)[:, 1].cpu().numpy()
-        auc = roc_auc_score(labels, probs)
-    except:
-        auc = 0.0
-    
-    return {
-        'accuracy': acc,
-        'precision': precision,
-        'recall': recall,
-        'f1': f1,
-        'auc': auc
-    }
+def seed_everything(seed):
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
-def train_epoch(model, dataloader, optimizer, scheduler, device, epoch):
-    """Train for one epoch."""
-    model.train()
-    total_loss = 0
-    all_preds = []
-    all_labels = []
-    
-    criterion = nn.CrossEntropyLoss()
-    
-    pbar = tqdm(dataloader, desc=f"Epoch {epoch} [Train]")
-    for batch in pbar:
-        # Move to device
-        input_ids = batch['input_ids'].to(device)
-        attention_mask = batch['attention_mask'].to(device)
-        graph_x = batch['graph_x'].to(device)
-        graph_edge_index = batch['graph_edge_index'].to(device)
-        graph_batch = batch['graph_batch'].to(device)
-        labels = batch['labels'].to(device)
-        
-        # Forward pass
-        optimizer.zero_grad()
-        logits = model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            graph_x=graph_x,
-            graph_edge_index=graph_edge_index,
-            graph_batch=graph_batch
-        )
-        
-        # Compute loss
-        loss = criterion(logits, labels)
-        
-        # Backward pass
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
-        scheduler.step()
-        
-        # Track metrics
-        total_loss += loss.item()
-        all_preds.append(logits.detach())
-        all_labels.append(labels)
-        
-        pbar.set_postfix({'loss': f"{loss.item():.4f}"})
-    
-    # Compute epoch metrics
-    all_preds = torch.cat(all_preds)
-    all_labels = torch.cat(all_labels)
-    metrics = compute_metrics(all_preds, all_labels)
-    metrics['loss'] = total_loss / len(dataloader)
-    
-    return metrics
+def metrics(logits, labels):
+    probs = torch.softmax(logits, 1)[:, 1].cpu().numpy()
+    y = labels.cpu().numpy(); pred = (probs >= .5).astype(int)
+    out = {"accuracy": accuracy_score(y, pred), "f1": f1_score(y, pred, zero_division=0),
+           "mcc": matthews_corrcoef(y, pred)}
+    out["auroc"] = roc_auc_score(y, probs) if len(np.unique(y)) == 2 else None
+    out["auprc"] = average_precision_score(y, probs) if len(np.unique(y)) == 2 else None
+    return out
 
 
-def evaluate(model, dataloader, device, split_name="Val"):
-    """Evaluate the model."""
-    model.eval()
-    total_loss = 0
-    all_preds = []
-    all_labels = []
-    
-    criterion = nn.CrossEntropyLoss()
-    
+def evaluate(model, loader, device, criterion):
+    model.eval(); logits_all=[]; labels_all=[]; losses=[]
     with torch.no_grad():
-        pbar = tqdm(dataloader, desc=f"[{split_name}]")
-        for batch in pbar:
-            # Move to device
-            input_ids = batch['input_ids'].to(device)
-            attention_mask = batch['attention_mask'].to(device)
-            graph_x = batch['graph_x'].to(device)
-            graph_edge_index = batch['graph_edge_index'].to(device)
-            graph_batch = batch['graph_batch'].to(device)
-            labels = batch['labels'].to(device)
-            
-            # Forward pass
-            logits = model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                graph_x=graph_x,
-                graph_edge_index=graph_edge_index,
-                graph_batch=graph_batch
-            )
-            
-            # Compute loss
-            loss = criterion(logits, labels)
-            total_loss += loss.item()
-            
-            all_preds.append(logits)
-            all_labels.append(labels)
-    
-    # Compute metrics
-    all_preds = torch.cat(all_preds)
-    all_labels = torch.cat(all_labels)
-    metrics = compute_metrics(all_preds, all_labels)
-    metrics['loss'] = total_loss / len(dataloader)
-    
-    return metrics
+        for b in loader:
+            logits=model(b["input_ids"].to(device), b["attention_mask"].to(device), b["graph"].to(device))
+            labels=b["labels"].to(device); logits_all.append(logits.cpu()); labels_all.append(labels.cpu())
+            losses.append(float(criterion(logits, labels).item()))
+    logits=torch.cat(logits_all); labels=torch.cat(labels_all)
+    result=metrics(logits, labels); result["loss"]=float(np.mean(losses))
+    probabilities=torch.softmax(logits,1)[:,1].numpy(); truth=labels.numpy()
+    result["bootstrap_95ci"]={name:bootstrap_ci(truth, probabilities, name, n_boot=1000)
+                              for name in ("auroc","auprc","mcc","f1")}
+    return result
 
 
 def main(args):
-    # Configuration
-    config = ModelConfig()
-    config.batch_size = args.batch_size
-    config.num_epochs = args.num_epochs
-    config.device = args.device
-    
-    # Set device with MPS support for Apple Silicon
-    if torch.cuda.is_available():
-        device = torch.device('cuda')
-    elif torch.backends.mps.is_available():
-        device = torch.device('mps')
-        print("🚀 Using Apple Silicon GPU (MPS)")
-    else:
-        device = torch.device('cpu')
-    print(f"Using device: {device}")
-    
-    # Load dataset
-    full_dataset = MirNADataset(
-        csv_path=args.data_path,
-        config=config,
-        predict_structure=args.predict_structure
-    )
-    
-    # Split into train/val/test
-    total_size = len(full_dataset)
-    train_size = int(0.7 * total_size)
-    val_size = int(0.15 * total_size)
-    test_size = total_size - train_size - val_size
-    
-    train_dataset, val_dataset, test_dataset = random_split(
-        full_dataset,
-        [train_size, val_size, test_size],
-        generator=torch.Generator().manual_seed(42)
-    )
-    
-    print(f"\nDataset splits:")
-    print(f"  Train: {len(train_dataset)}")
-    print(f"  Val: {len(val_dataset)}")
-    print(f"  Test: {len(test_dataset)}")
-    
-    # Create dataloaders
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=config.batch_size,
-        shuffle=True,
-        collate_fn=collate_hybrid_batch,
-        num_workers=args.num_workers
-    )
-    
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=config.batch_size,
-        shuffle=False,
-        collate_fn=collate_hybrid_batch,
-        num_workers=args.num_workers
-    )
-    
-    test_loader = DataLoader(
-        test_dataset,
-        batch_size=config.batch_size,
-        shuffle=False,
-        collate_fn=collate_hybrid_batch,
-        num_workers=args.num_workers
-    )
-    
-    # Initialize model
-    print("\nInitializing model...")
-    model = HybridMirNA(config).to(device)
-    
-    # Optimizer with different learning rates
-    param_groups = model.get_separate_parameter_groups()
-    optimizer = AdamW(param_groups, weight_decay=config.weight_decay)
-    
-    # Learning rate scheduler
-    total_steps = len(train_loader) * config.num_epochs
-    scheduler = get_linear_schedule_with_warmup(
-        optimizer,
-        num_warmup_steps=config.warmup_steps,
-        num_training_steps=total_steps
-    )
-    
-    # Training loop
-    print("\n" + "="*50)
-    print("Starting Training")
-    print("="*50)
-    
-    best_val_f1 = 0.0
-    history = {'train': [], 'val': []}
-    
-    for epoch in range(1, config.num_epochs + 1):
-        # Train
-        train_metrics = train_epoch(model, train_loader, optimizer, scheduler, device, epoch)
-        
-        # Validate
-        val_metrics = evaluate(model, val_loader, device, split_name="Val")
-        
-        # Log
-        print(f"\nEpoch {epoch}/{config.num_epochs}")
-        print(f"  Train - Loss: {train_metrics['loss']:.4f}, "
-              f"Acc: {train_metrics['accuracy']:.4f}, "
-              f"F1: {train_metrics['f1']:.4f}")
-        print(f"  Val   - Loss: {val_metrics['loss']:.4f}, "
-              f"Acc: {val_metrics['accuracy']:.4f}, "
-              f"F1: {val_metrics['f1']:.4f}, "
-              f"AUC: {val_metrics['auc']:.4f}")
-        
-        history['train'].append(train_metrics)
-        history['val'].append(val_metrics)
-        
-        # Save best model
-        if val_metrics['f1'] > best_val_f1 or epoch == 1:  # Always save first epoch
-            best_val_f1 = max(val_metrics['f1'], best_val_f1)
-            os.makedirs(args.output_dir, exist_ok=True)
-            checkpoint_path = os.path.join(args.output_dir, 'best_model.pt')
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'val_f1': best_val_f1,
-                'config': config.__dict__
-            }, checkpoint_path)
-            print(f"  ✓ Saved best model (F1: {best_val_f1:.4f})")
-    
-    # Final evaluation on test set
-    print("\n" + "="*50)
-    print("Final Evaluation on Test Set")
-    print("="*50)
-    
-    # Load best model
-    checkpoint = torch.load(os.path.join(args.output_dir, 'best_model.pt'), weights_only=False)
-    model.load_state_dict(checkpoint['model_state_dict'])
-    
-    test_metrics = evaluate(model, test_loader, device, split_name="Test")
-    
-    print(f"\nTest Results:")
-    print(f"  Accuracy:  {test_metrics['accuracy']:.4f}")
-    print(f"  Precision: {test_metrics['precision']:.4f}")
-    print(f"  Recall:    {test_metrics['recall']:.4f}")
-    print(f"  F1 Score:  {test_metrics['f1']:.4f}")
-    print(f"  ROC-AUC:   {test_metrics['auc']:.4f}")
-    
-    # Save results
-    results = {
-        'test_metrics': test_metrics,
-        'best_val_f1': best_val_f1,
-        'history': history
-    }
-    
-    results_path = os.path.join(args.output_dir, 'results.json')
-    with open(results_path, 'w') as f:
-        # Convert numpy types to native Python types
-        def convert(obj):
-            if isinstance(obj, np.integer):
-                return int(obj)
-            elif isinstance(obj, np.floating):
-                return float(obj)
-            elif isinstance(obj, np.ndarray):
-                return obj.tolist()
-            elif isinstance(obj, dict):
-                return {k: convert(v) for k, v in obj.items()}
-            elif isinstance(obj, list):
-                return [convert(item) for item in obj]
-            return obj
-        
-        json.dump(convert(results), f, indent=2)
-    
-    print(f"\n✓ Results saved to {results_path}")
+    seed_everything(args.seed)
+    device=torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
+    config=ModelConfig(num_epochs=args.num_epochs, batch_size=args.batch_size, seed=args.seed,
+                       gnn_type=args.gnn, fusion=args.fusion, loss=args.loss, max_seq_length=args.max_length,
+                       use_sequence=args.use_sequence, use_structure=args.use_structure)
+    ds=MiRNADataset(args.data_path, max_length=config.max_seq_length, predict_structure=args.predict_structure)
+    frame=ds.data
+    clusters=cluster_sequences(frame.sequence.tolist(), threshold=args.cluster_threshold)
+    split=stratified_group_split(frame.label.to_numpy(), clusters, seed=args.seed)
+    out=Path(args.output_dir); out.mkdir(parents=True, exist_ok=True)
+    np.savez(out/"split_indices.npz", **split)
+    pd_frame=frame.copy(); pd_frame["cluster_id"]=clusters; pd_frame.to_csv(out/"cluster_assignments.csv", index=False)
+    loaders={name:DataLoader(Subset(ds, idx.tolist()), batch_size=config.batch_size,
+               shuffle=(name=="train"), collate_fn=collate_hybrid_batch) for name,idx in split.items()}
+    model=HybridMirNA(config).to(device)
+    weights=torch.tensor(config.class_weights, dtype=torch.float, device=device)
+    if args.loss == "focal": criterion=FocalLoss(alpha=weights, gamma=config.focal_gamma)
+    elif args.loss == "label_smoothing": criterion=torch.nn.CrossEntropyLoss(weight=weights, label_smoothing=config.label_smoothing)
+    else: criterion=torch.nn.CrossEntropyLoss(weight=weights)
+    optimizer=torch.optim.AdamW(model.get_separate_parameter_groups(), weight_decay=config.weight_decay)
+    scheduler=get_linear_schedule_with_warmup(optimizer, config.warmup_steps, max(1,len(loaders['train'])*args.num_epochs))
+    best=-1; stale=0; history=[]; start=time.time()
+    for epoch in range(args.num_epochs):
+        model.train(); losses=[]
+        for b in loaders["train"]:
+            optimizer.zero_grad(set_to_none=True)
+            logits=model(b["input_ids"].to(device), b["attention_mask"].to(device), b["graph"].to(device))
+            loss=criterion(logits, b["labels"].to(device)); loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); optimizer.step(); scheduler.step(); losses.append(loss.item())
+        val=evaluate(model, loaders["val"], device, criterion); row={"epoch":epoch+1,"train_loss":float(np.mean(losses)),"val":val}; history.append(row)
+        score=val["f1"]
+        if score > best:
+            best=score; stale=0
+            torch.save({"model_state_dict":model.state_dict(),"config":config.to_dict(),"epoch":epoch+1,"val_f1":best},out/"best_model.pt")
+        else:
+            stale += 1
+            if stale >= config.patience: break
+    checkpoint=torch.load(out/"best_model.pt", map_location=device, weights_only=True)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    test=evaluate(model, loaders["test"], device, criterion)
+    results={"test_metrics":test,"best_val_f1":best,"best_epoch":checkpoint["epoch"],"history":history,
+             "seed":args.seed,"device":str(device),"wall_seconds":time.time()-start,"config":config.to_dict(),
+             "split_sizes":{k:int(len(v)) for k,v in split.items()},"cluster_threshold":args.cluster_threshold}
+    (out/"results.json").write_text(json.dumps(results,indent=2),encoding="utf-8")
+    print(json.dumps(results,indent=2))
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Train HybridMirNA model')
-    
-    # Data
-    parser.add_argument('--data_path', type=str, required=True,
-                        help='Path to CSV file with sequence/structure/label')
-    parser.add_argument('--predict_structure', action='store_true',
-                        help='Use RNAfold to predict missing structures')
-    
-    # Training
-    parser.add_argument('--batch_size', type=int, default=16)
-    parser.add_argument('--num_epochs', type=int, default=10)
-    parser.add_argument('--num_workers', type=int, default=4)
-    parser.add_argument('--device', type=str, default='cuda')
-    
-    # Output
-    parser.add_argument('--output_dir', type=str, default='./outputs')
-    
-    args = parser.parse_args()
-    main(args)
+if __name__ == "__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--data_path",required=True); p.add_argument("--output_dir",default="outputs")
+    p.add_argument("--batch_size",type=int,default=16); p.add_argument("--num_epochs",type=int,default=10)
+    p.add_argument("--device",default="auto"); p.add_argument("--num_workers",type=int,default=0)
+    p.add_argument("--seed",type=int,default=42); p.add_argument("--max_length",type=int,default=128)
+    p.add_argument("--predict_structure",action="store_true"); p.add_argument("--cluster_threshold",type=float,default=.8)
+    p.add_argument("--gnn",choices=["gine","gcn","gat"],default="gine")
+    p.add_argument("--fusion",choices=["concat","cross_attention"],default="concat")
+    p.add_argument("--loss",choices=["cross_entropy","focal","label_smoothing"],default="cross_entropy")
+    p.add_argument("--use-sequence",action=argparse.BooleanOptionalAction,default=True)
+    p.add_argument("--use-structure",action=argparse.BooleanOptionalAction,default=True)
+    main(p.parse_args())

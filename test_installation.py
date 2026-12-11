@@ -197,7 +197,7 @@ def run_tests():
     
     all_passed = True
     for name, passed, message in results:
-        status = "✓ PASS" if passed else "✗ FAIL"
+        status = "PASS" if passed else "FAIL"
         print(f"  {name}: {status}")
         if not passed:
             all_passed = False
@@ -207,13 +207,13 @@ def run_tests():
     print("=" * 70)
     
     if all_passed:
-        print("✓ All tests passed! You're ready to train.")
+        print("All tests passed! You're ready to train.")
         print()
         print("Next steps:")
         print("  1. Visualize samples: python visualize_interactive.py --data_path data/mirna_dataset.csv")
         print("  2. Train model: python -m src.train --data_path data/mirna_dataset.csv")
     else:
-        print("✗ Some tests failed. Please fix issues before training.")
+        print("Some tests failed. Please fix issues before training.")
         print()
         print("Common fixes:")
         print("  - Missing structures: python generate_structures.py")

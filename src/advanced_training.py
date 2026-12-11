@@ -10,15 +10,16 @@ import torch.nn.functional as F
 class FocalLoss(nn.Module):
     """Focal Loss for imbalanced datasets"""
     
-    def __init__(self, alpha=0.25, gamma=2.0):
+    def __init__(self, alpha=None, gamma=2.0):
         super().__init__()
-        self.alpha = alpha
+        self.register_buffer("alpha", torch.as_tensor(alpha, dtype=torch.float) if alpha is not None else None)
         self.gamma = gamma
         
     def forward(self, inputs, targets):
         bce_loss = F.cross_entropy(inputs, targets, reduction='none')
         pt = torch.exp(-bce_loss)
-        focal_loss = self.alpha * (1 - pt) ** self.gamma * bce_loss
+        alpha = self.alpha.to(inputs.device)[targets] if self.alpha is not None and self.alpha.ndim else self.alpha
+        focal_loss = (1.0 if alpha is None else alpha) * (1 - pt) ** self.gamma * bce_loss
         return focal_loss.mean()
 
 
@@ -43,6 +44,7 @@ def get_cosine_schedule_with_warmup(optimizer, num_warmup_steps, num_training_st
         if current_step < num_warmup_steps:
             return float(current_step) / float(max(1, num_warmup_steps))
         progress = float(current_step - num_warmup_steps) / float(max(1, num_training_steps - num_warmup_steps))
-        return max(0.0, 0.5 * (1.0 + torch.cos(torch.tensor(progress * 3.14159))))
+        import math
+        return max(0.0, 0.5 * (1.0 + math.cos(progress * math.pi)))
     
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)

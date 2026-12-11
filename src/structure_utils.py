@@ -20,6 +20,8 @@ def parse_structure(structure: str) -> List[Tuple[int, int]]:
         >>> parse_structure("(((...)))")
         [(0, 8), (1, 7), (2, 6)]
     """
+    if not structure:
+        return []
     pairs = []
     stack = []
 
@@ -27,9 +29,15 @@ def parse_structure(structure: str) -> List[Tuple[int, int]]:
         if char == '(':
             stack.append(i)
         elif char == ')':
-            if stack:
-                j = stack.pop()
-                pairs.append((j, i))
+            if not stack:
+                raise ValueError("Unbalanced dot-bracket structure")
+            j = stack.pop()
+            pairs.append((j, i))
+        elif char != '.':
+            raise ValueError(f"Unsupported dot-bracket character: {char!r}")
+
+    if stack:
+        raise ValueError("Unbalanced dot-bracket structure")
 
     return pairs
 
@@ -84,6 +92,8 @@ def validate_structure(sequence: str, structure: str) -> bool:
         True if valid, False otherwise
     """
     if len(sequence) != len(structure):
+        return False
+    if any(char not in ".()" for char in structure):
         return False
 
     # Check balanced parentheses

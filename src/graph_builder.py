@@ -24,16 +24,16 @@ def sequence_to_graph(
     Returns:
         PyG Data object with graph
     """
+    if not sequence:
+        raise ValueError("Sequence must not be empty")
+    sequence = sequence.upper().replace("T", "U")
+    if any(nuc not in "ACGUN" for nuc in sequence):
+        raise ValueError("Sequence must contain only A/C/G/U/N")
     # Validate inputs
     if structure is not None:
         structure = structure.strip()
         if len(structure) != len(sequence):
-            # Try to fix common issues
-            if len(structure) > len(sequence):
-                structure = structure[:len(sequence)]
-            else:
-                # Pad with dots
-                structure = structure + '.' * (len(sequence) - len(structure))
+            raise ValueError("Structure length must match sequence length")
         
         # Validate structure
         if not validate_structure(sequence, structure):
