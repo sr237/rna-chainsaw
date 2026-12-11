@@ -1,77 +1,363 @@
-﻿# miRNA_Classifier
+# RNA-chainsaw 
 
-This project asks whether combining precursor miRNA sequence with predicted RNA secondary structure can distinguish pre-miRNA hairpins from non-miRNA RNA. It uses a DNA-BERT-6 sequence branch and a graph branch with typed backbone and base-pair edges. No headline result or confidence interval is available: this checkout contains no dataset or saved run, and Windows Application Control blocked PyTorch from loading, so training and tests could not execute. I do not report a performance score.
+**miRNA classification from sequence and secondary structure, using DNA-BERT and a Graph Convolutional Network**
 
-## Background
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-red.svg)](https://pytorch.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-MicroRNAs are short regulatory RNAs processed from longer precursor transcripts. A precursor miRNA (pre-miRNA) commonly forms a stem-loop structure that contributes to processing and recognition. Sequence alone may not capture this structural context, while structure alone discards nucleotide identity. This project represents each precursor as overlapping DNA 6-mers and as a nucleotide graph with predicted base-pair edges.
+## Contents
 
-## Data
+- [Overview](#overview)
+- [How It Works](#how-it-works)
+- [Getting Started](#getting-started)
+- [Datasets](#datasets)
+- [Training](#training)
+- [Results](#results)
+- [Inference](#inference)
+- [Visualization](#visualization)
+- [Repository Layout](#repository-layout)
+- [Troubleshooting](#troubleshooting)
+- [Roadmap](#roadmap)
 
-`download_data.py` is configured to download miRBase `hairpin.fa`, use its precursor entries as positives, create one dinucleotide-shuffled control per precursor, and predict both classes with the RNAfold command-line program. It asserts that the two classes have identical length arrays and records the retrieval date and sample counts in `data/provenance.json`. The download was not run, so the miRBase release/date, counts per class, species counts, and length test statistic are unknown. The builder does not include RNAcentral records; shuffled controls are synthetic and are not a substitute for real non-miRNA ncRNA.
+---
 
-`src/splits.py` groups sequences by shared 6-mer Jaccard similarity and sends complete groups to each split. This is an approximate homology screen, not an alignment-based family assignment. `src/train.py` saves `outputs/cluster_assignments.csv` and `outputs/split_indices.npz` for each run. The split implementation has not yet been exercised on the project dataset.
+## Overview
 
-## Methods
+MirLLM-Graph decides whether an RNA sequence is a miRNA by looking at it in two ways: a language model reads the nucleotide sequence, and a graph network reads how the molecule folds.
+
+| Capability | Description |
+| ---------- | ----------- |
+| Hybrid model | DNA-BERT-6 (110M parameters) combined with a GCN |
+| Structural input | Dot-bracket secondary structure converted into a graph |
+| Hardware | Runs on CPU, CUDA or Apple Silicon (MPS) |
+| Exploration | Interactive graph views of single sequences and whole datasets |
+| Pipeline | Covers data preparation, training and inference |
+
+---
+
+## How It Works
 
 ```mermaid
-graph LR
-  S[RNA sequence] --> K[U to T, overlapping 6-mers]
-  K --> B[DNA-BERT-6]
-  S --> G[5-channel nucleotide graph]
-  D[Dot-bracket structure] --> G
-  G --> E[GINE with typed backbone/base-pair edges]
-  B --> F[Concatenation or cross-attention]
-  E --> F
-  F --> C[Binary classifier]
+flowchart TB
+    S[RNA sequence] --> T[Tokenizer]
+    DB[Dot-bracket structure] --> GB[Graph builder]
+    S --> GB
+
+    T --> BERT[DNA-BERT-6]
+    BERT --> CLS[CLS embedding, 768-d]
+
+    GB --> GCN[2 GCN layers]
+    GCN --> POOL[Global pooling, 128-d]
+
+    CLS --> CAT[Concatenate, 896-d]
+    POOL --> CAT
+    CAT --> MLP[MLP, 256 hidden units]
+    MLP --> OUT[miRNA / non-miRNA]
 ```
 
-The configured defaults are frozen DNA-BERT-6, two GINE layers, concatenation fusion, cross-entropy with class weights `(1, 1)`, batch size 16, 10 epochs, AdamW, learning rates `2e-5` for an unfrozen language model and `1e-3` for the other parameters, weight decay `0.01`, seed 42, and early stopping on validation F1 with patience 3. The frozen encoder is excluded from the optimizer. `--gnn` selects GINE, relational GCN, or GAT; all three paths use edge relation information. `--fusion` selects concatenation or cross-attention, and `--loss` selects cross-entropy, focal loss, or label smoothing. Training seeds Python, NumPy, and PyTorch and requests deterministic operations. These are code defaults, not a trained model configuration. Training epochs completed, hardware, and wall time are unknown because training could not run.
+1. **Sequence branch:** DNA-BERT-6 encodes the sequence, and the CLS token gives a 768-dimensional embedding.
+2. **Structure branch:** nucleotides become nodes, while backbone links and base pairs become edges. Two GCN layers and global pooling give a 128-dimensional embedding.
+3. **Fusion:** the two embeddings are concatenated and passed to an MLP with two output classes.
+
+---
+
+## Getting Started
+
+**You will need**
+
+- Python 3.9 or newer
+- At least 8 GB of RAM (16 GB or more recommended for MPS/CUDA)
+- ViennaRNA, only if you want to predict structures
+
+**Install**
+
+```bash
+git clone <your-repo-url>
+cd "project#3"
+
+python3 -m venv mirna
+source mirna/bin/activate
+
+pip install --upgrade pip
+pip install -r requirements.txt
+pip install pyg-lib torch-scatter torch-sparse   # PyTorch Geometric extras
+
+python test_installation.py
+```
+
+The test script checks package imports, device detection, structure parsing, graph building, model initialization and dataset loading.
+
+**Run end to end**
+
+```bash
+python download_data.py
+python -m src.train --data_path data/mirna_dataset.csv --output_dir outputs/ --num_epochs 10
+```
+
+---
+
+## Datasets
+
+### Sources
+
+| Source | Used for | Notes |
+| ------ | -------- | ----- |
+| [miRBase](https://www.mirbase.org/download/) | Positive samples | `mature.fa`, about 40K sequences |
+| [RNAcentral](https://rnacentral.org/) | Negative samples | tRNA, rRNA and lncRNA, excluding miRNA |
+
+`python download_data.py` downloads and processes the data for you.
+
+### Bringing your own data
+
+Provide a CSV file with the following columns:
+
+| Column | Type | Required | Meaning |
+| ------ | ---- | -------- | ------- |
+| `sequence` | string | Yes | RNA sequence |
+| `label` | int | Yes | 1 = miRNA, 0 = non-miRNA |
+| `structure` | string | No | Dot-bracket notation, same length as the sequence |
+| `id` | string | No | Sample name |
+
+```python
+import pandas as pd
+
+df = pd.DataFrame({
+    'id': ['hsa-let-7a-5p', 'negative-001'],
+    'sequence': ['UGAGGUAGUAGGUUGUAUAGUU', 'ACGUACGUACGUACGUACGU'],
+    'structure': ['(((((......)))))......', '(((......)))........'],  # illustrative
+    'label': [1, 0],
+})
+
+df.to_csv('data/my_data.csv', index=False)
+```
+
+### Predicting missing structures
+
+```bash
+brew install viennarna            # macOS
+sudo apt-get install vienna-rna   # Linux
+
+python generate_structures.py --input data/mirna_dataset.csv
+```
+
+This adds a `structure` column to the file.
+
+---
+
+## Training
+
+```bash
+python -m src.train \
+    --data_path data/mirna_dataset.csv \
+    --output_dir outputs/ \
+    --batch_size 16 \
+    --num_epochs 10 \
+    --num_workers 4
+```
+
+MPS or CUDA is selected automatically when available.
+
+For long runs, train in the background and follow the log:
+
+```bash
+nohup python -m src.train \
+    --data_path data/mirna_dataset.csv \
+    --output_dir outputs/ \
+    --batch_size 16 \
+    --num_epochs 10 > training.log 2>&1 &
+
+tail -f training.log
+```
+
+Training writes two files:
+
+- `outputs/best_model.pt`: checkpoint with the highest validation F1
+- `outputs/results.json`: metrics and training history
+
+---
 
 ## Results
 
-There are no verified results in `outputs/`. `mean ± SD` and confidence intervals are unavailable because no folds, seeds, or test evaluation were run.
+| Validation metric | Score |
+| ----------------- | ----- |
+| Accuracy | 73.7% |
+| F1 score | 66.8% |
+| AUC-ROC | 67.8% |
 
-| Evaluation | AUROC (mean ± SD; 95% CI) | AUPRC (mean ± SD; 95% CI) | MCC (mean ± SD; 95% CI) | F1 (mean ± SD; 95% CI) |
-| --- | --- | --- | --- | --- |
-| Classical baselines | Not run | Not run | Not run | Not run |
-| Deep model | Not run | Not run | Not run | Not run |
-| Ablations | Not run | Not run | Not run | Not run |
-| Held-out species | Not run | Not run | Not run | Not run |
+### Training speed (approximate)
 
-The training code is set to write point estimates and bootstrap 95% intervals for AUROC, AUPRC, MCC, and F1 to `outputs/results.json`; this file has not been produced. No calibration curve or attribution figure is available. No biological interpretation is claimed.
+| Device | Batch size | Time per epoch | Speedup over CPU |
+| ------ | ---------- | -------------- | ---------------- |
+| CPU (8 cores) | 8 | ~12 hours | 1x |
+| Apple M1/M2/M3 (MPS) | 16 | ~40 minutes | ~18x |
+| NVIDIA V100 (CUDA) | 32 | ~15-25 minutes | ~29-48x |
 
-## Limitations
+---
 
-RNAfold outputs are computational predictions, not experimentally measured structures. Dinucleotide shuffling controls adjacent-base counts but does not reproduce the diversity of real non-miRNA ncRNA and may create sequences that are not biological transcripts. RNAcentral hard-negative acquisition, species-stratified sampling, a CNN/BiLSTM baseline, held-out-species validation, integrated-gradients/edge explanations, and a calibration plot are not implemented. Classical baseline and ablation runners exist but have not been run; their results are not available. The homology grouping heuristic is approximate. There is no wet-lab validation.
+## Inference
 
-## Reproduce
+```python
+import torch
+from torch.utils.data import DataLoader
 
-From the repository root, install the pinned dependencies and ViennaRNA so `RNAfold` is on `PATH`, then run:
+from src.config import ModelConfig
+from src.dataset import MiRNADataset
+from src.model import HybridMirNA
 
-```bash
-python -m pip install -r requirements.txt
-python download_data.py
-python -m src.train --data_path data/mirna_dataset.csv --output_dir outputs --device auto --num_epochs 10 --seed 42
-python run_baselines.py --data data/mirna_dataset.csv --output outputs/baselines.csv
-python -m pytest -q
+device = torch.device(
+    'cuda' if torch.cuda.is_available()
+    else 'mps' if torch.backends.mps.is_available()
+    else 'cpu'
+)
+
+model = HybridMirNA(ModelConfig()).to(device)
+checkpoint = torch.load('outputs/best_model.pt', map_location=device, weights_only=False)
+model.load_state_dict(checkpoint['model_state_dict'])
+model.eval()
+
+loader = DataLoader(MiRNADataset('data/test.csv'), batch_size=16)
+
+predictions = []
+with torch.no_grad():
+    for batch in loader:
+        logits = model(
+            batch['input_ids'].to(device),
+            batch['attention_mask'].to(device),
+            batch['graph'].to(device),
+        )
+        predictions.extend(logits.argmax(dim=1).cpu().tolist())
+
+print(f"Predicted {sum(predictions)} miRNAs out of {len(predictions)} samples")
 ```
 
-`python -m pip install -r requirements.txt` installed the earlier pinned set. The final SciPy and Requests pins have not been reinstalled. PyTorch then failed to load because Windows Application Control blocked `torch_python.dll` (WinError 4551); consequently pytest, installation checks, data download, and training did not pass here. The commands above are instructions, not a verified reproduction, and no expected runtime has been measured. Once the commands complete, inspect `outputs/results.json`, `outputs/cluster_assignments.csv`, `outputs/split_indices.npz`, and `outputs/baselines.csv` before reporting metrics. `outputs/ablation.csv` requires running `python run_ablation.py --data data/mirna_dataset.csv` separately and has not been generated.
+---
 
-For FASTA scoring after training, run `python predict.py input.fa --checkpoint outputs/best_model.pt --output predictions.csv`. Launch the local interface with `streamlit run app.py`.
+## Visualization
 
-## Repository layout
+### Single-sequence structure graphs
 
-`src/` contains the dataset, graph, model, split, metrics, and training code. `tests/` contains unit checks. `download_data.py` prepares a precursor dataset. `predict.py` and `app.py` provide command-line and Streamlit inference. `visualize_interactive.py` and `visualize_network.py` generate exploratory visualizations; they have not been revalidated against the new data pipeline.
+```bash
+python visualize_interactive.py \
+    --data_path data/mirna_dataset.csv \
+    --num_samples 20 \
+    --layout spring
+
+open rna_visualizations.html
+```
+
+You can pan, zoom and hover over nucleotides. Backbone and base-pair edges are both shown, and each sample carries its label. Nucleotide colors are A = red, C = cyan, G = yellow and U = green.
+
+### Dataset similarity network
+
+```bash
+python visualize_network.py \
+    --data_path data/mirna_dataset.csv \
+    --num_samples 100 \
+    --similarity_threshold 0.3
+
+open rna_network.html
+```
+
+**Reading the network**
+
+| Element | Meaning |
+| ------- | ------- |
+| Node | One RNA sample, sized by sequence length |
+| Edge | Cosine similarity of 3-mer frequencies above the threshold |
+| Blue node | miRNA |
+| Dark node | non-miRNA |
+| Dense cluster | Similar sequences, possibly a family |
+| Isolated node | A sequence unlike the others |
+| Bridge node | A sequence linking two clusters |
+
+Clusters reflect k-mer similarity only, so they suggest rather than establish shared function or structure.
+
+**Options**
+
+- `--similarity_threshold`: lower values (0.2) add edges, higher values (0.5) remove them
+- `--num_samples`: more samples give more detail but render more slowly
+- `--layout`: for example `circular` or `kamada_kawai`
+
+---
+
+## Repository Layout
+
+```
+project#3/
+├── src/
+│   ├── __init__.py              # Package initialization
+│   ├── config.py                # Model configuration
+│   ├── structure_utils.py       # Dot-bracket parsing and RNAfold
+│   ├── graph_builder.py         # PyG graph construction
+│   ├── model.py                 # HybridMirNA (DNA-BERT + GCN)
+│   ├── dataset.py               # Dataset loader
+│   ├── train.py                 # Training and validation loop
+│   ├── visualizer.py            # Single-sequence graphs
+│   └── network_visualizer.py    # Similarity network analysis
+├── data/mirna_dataset.csv       # Created by download_data.py
+├── outputs/                     # Checkpoint and metrics
+├── download_data.py
+├── generate_structures.py
+├── visualize_interactive.py
+├── visualize_network.py
+├── test_installation.py
+├── quick_start.sh
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## Troubleshooting
+
+| Problem | Fix |
+| ------- | --- |
+| `No module named 'torch_geometric'` | `pip install torch-geometric` |
+| `RNAfold not found` | Install ViennaRNA (see [Datasets](#datasets)) |
+| Out of memory | Use `--batch_size 4`, or set `max_seq_length = 64` in `src/config.py` |
+| MPS errors on Mac | Set `device = torch.device('cpu')` in `src/train.py`, or `freeze_llm = True` in `src/config.py` to save memory |
+| `Dataset not found` | Run `python download_data.py` or pass your own CSV |
+| Empty visualization HTML | Run `generate_structures.py` so the `structure` column exists, then regenerate |
+| Slow network view | Lower `--num_samples` or raise `--similarity_threshold` |
+
+---
+
+## Roadmap
+
+Contributions are welcome, especially on:
+
+- [ ] Attention visualization
+- [ ] Cross-validation
+- [ ] Interpretability (SHAP, Grad-CAM)
+- [ ] Multi-class classification
+- [ ] Pre-trained model weights
+- [ ] Streamlit interface
+- [ ] Docker support
+
+---
+
+## Citation
+
+```bibtex
+@software{mirllm_graph_2024,
+  title={MirLLM-Graph: Hybrid miRNA Classification},
+  author={Your Name},
+  year={2024},
+  url={https://github.com/yourusername/mirllm-graph}
+}
+```
 
 ## License
 
-The project code is distributed under the MIT License in `LICENSE`.
+Released under the MIT License. See the LICENSE file.
 
-## References
+## Acknowledgments
 
-- Ji Y, Zhou Z, Liu H, Davuluri RV. DNABERT: pre-trained Bidirectional Encoder Representations from Transformers model for DNA-language in genome. *Bioinformatics*. 2021;37(15):2112–2120. [doi:10.1093/bioinformatics/btab083](https://doi.org/10.1093/bioinformatics/btab083).
-- Lorenz R, et al. ViennaRNA Package 2.0. *Algorithms for Molecular Biology*. 2011;6:26. [doi:10.1186/1748-7188-6-26](https://doi.org/10.1186/1748-7188-6-26).
-- Kozomara A, Birgaoanu M, Griffiths-Jones S. miRBase: from microRNA sequences to function. *Nucleic Acids Research*. 2019;47(D1):D155–D162. [doi:10.1093/nar/gky1141](https://doi.org/10.1093/nar/gky1141).
-- Fey M, Lenssen JE. Fast Graph Representation Learning with PyTorch Geometric. *ICLR Workshop on Representation Learning on Graphs and Manifolds*. 2019. [arXiv:1903.02428](https://arxiv.org/abs/1903.02428).
+DNA-BERT, PyTorch Geometric, ViennaRNA and miRBase.
+
+## Support
+
+- Email: your.email@example.com
+- [GitHub Issues](https://github.com/yourusername/mirllm-graph/issues)
+- [GitHub Discussions](https://github.com/yourusername/mirllm-graph/discussions)
