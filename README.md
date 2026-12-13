@@ -356,8 +356,3 @@ Released under the MIT License. See the LICENSE file.
 
 DNA-BERT, PyTorch Geometric, ViennaRNA and miRBase.
 
-## Support
-
-- Email: your.email@example.com
-- [GitHub Issues](https://github.com/yourusername/mirllm-graph/issues)
-- [GitHub Discussions](https://github.com/yourusername/mirllm-graph/discussions)
